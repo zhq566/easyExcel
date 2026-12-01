@@ -1,0 +1,145 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Import Project="$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props" Condition="Exists('$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props')" />
+  <PropertyGroup>
+    <Configuration Condition=" '$(Configuration)' == '' ">Debug</Configuration>
+    <Platform Condition=" '$(Platform)' == '' ">x64</Platform>
+    <ProjectGuid>{6E1D9C42-7B3A-4F58-9A21-2C8D5B7E4F10}</ProjectGuid>
+    <OutputType>Library</OutputType>
+    <AppDesignerFolder>Forms</AppDesignerFolder>
+    <RootNamespace>EasyExcelTool</RootNamespace>
+    <AssemblyName>EPLAN.EplAddin.easyExcel</AssemblyName>
+    <!--
+      目标框架用 v4.7.2 而不是 v4.8：
+      参考插件 EPLAN.EplAddin.InsertGridEplanAPI1_1.dll 本身就是 .NET Framework 4.7.2，
+      EPLAN 2.9.4 的宿主进程也是 4.x，4.7.2 兼容面更宽；
+      而且本机只装了 v4.7.2 的参考程序集，写 v4.8 会在没有 VS 的机器上找不到引用而编译不过。
+    -->
+    <TargetFrameworkVersion>v4.7.2</TargetFrameworkVersion>
+    <FileAlignment>512</FileAlignment>
+    <Deterministic>true</Deterministic>
+    <TargetFrameworkProfile />
+    <!--
+      源码文件是无 BOM 的 UTF-8。csc 在没有 BOM 时按系统 ANSI 代码页解析，
+      中文注释和中文界面文字会变成乱码，所以这里强制指定代码页。
+    -->
+    <CodePage>65001</CodePage>
+  </PropertyGroup>
+
+  <!--
+    EPLAN 安装目录（Bin 的上一级）。
+    EPLAN 是 64 位进程，本项目只能编译为 x64。
+    换机器/换版本时只需改这一处，或通过 msbuild /p:EplanPlatformDir=... 覆盖。
+  -->
+  <PropertyGroup>
+    <EplanPlatformDir Condition=" '$(EplanPlatformDir)' == '' ">D:\Program Files\EPLAN\Platform\2.9.4</EplanPlatformDir>
+    <EplanBinDir>$(EplanPlatformDir)\Bin</EplanBinDir>
+  </PropertyGroup>
+
+  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|x64' ">
+    <DebugSymbols>true</DebugSymbols>
+    <DebugType>full</DebugType>
+    <Optimize>false</Optimize>
+    <OutputPath>bin\x64\Debug\</OutputPath>
+    <DefineConstants>DEBUG;TRACE</DefineConstants>
+    <ErrorReport>prompt</ErrorReport>
+    <WarningLevel>4</WarningLevel>
+    <PlatformTarget>x64</PlatformTarget>
+    <Prefer32Bit>false</Prefer32Bit>
+    <LangVersion>7.3</LangVersion>
+  </PropertyGroup>
+  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Release|x64' ">
+    <OutputPath>bin\x64\Release\</OutputPath>
+    <DefineConstants>TRACE</DefineConstants>
+    <Optimize>true</Optimize>
+    <DebugType>pdbonly</DebugType>
+    <ErrorReport>prompt</ErrorReport>
+    <WarningLevel>4</WarningLevel>
+    <PlatformTarget>x64</PlatformTarget>
+    <Prefer32Bit>false</Prefer32Bit>
+    <LangVersion>7.3</LangVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!--
+      只引 EPLAN 2.9.4 里确认存在的程序集。
+      Private=False：运行时由 EPLAN 宿主提供，不复制到输出目录。
+    -->
+    <Reference Include="Eplan.EplApi.AFu">
+      <SpecificVersion>False</SpecificVersion>
+      <HintPath>$(EplanBinDir)\Eplan.EplApi.AFu.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="Eplan.EplApi.Baseu">
+      <SpecificVersion>False</SpecificVersion>
+      <HintPath>$(EplanBinDir)\Eplan.EplApi.Baseu.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="Eplan.EplApi.Guiu">
+      <SpecificVersion>False</SpecificVersion>
+      <HintPath>$(EplanBinDir)\Eplan.EplApi.Guiu.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="Eplan.EplApi.DataModelu">
+      <SpecificVersion>False</SpecificVersion>
+      <HintPath>$(EplanBinDir)\Eplan.EplApi.DataModelu.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="Eplan.EplApi.EServicesu">
+      <SpecificVersion>False</SpecificVersion>
+      <HintPath>$(EplanBinDir)\Eplan.EplApi.EServicesu.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="Eplan.EplApi.HEServicesu">
+      <SpecificVersion>False</SpecificVersion>
+      <HintPath>$(EplanBinDir)\Eplan.EplApi.HEServicesu.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="System" />
+    <Reference Include="System.Core" />
+    <Reference Include="System.Data" />
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.Windows.Forms" />
+    <Reference Include="System.Xml" />
+    <Reference Include="System.Xml.Linq" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="AddIn.cs" />
+    <Compile Include="Actions\InsertTableAction.cs" />
+    <Compile Include="Forms\GridCanvas.cs" />
+    <Compile Include="Forms\TableEditorForm.cs" />
+    <Compile Include="Models\TableModel.cs" />
+    <Compile Include="Models\TableStore.cs" />
+    <Compile Include="Probe\ApiProbeAction.cs" />
+    <Compile Include="Services\ClipboardParser.cs" />
+    <Compile Include="Services\DiagnosticLogger.cs" />
+    <Compile Include="Services\MacroInserter.cs" />
+    <Compile Include="Services\PlacementPlanner.cs" />
+    <Compile Include="Services\TableBuilder.cs" />
+    <Compile Include="Services\TableLayout.cs" />
+    <Compile Include="Properties\AssemblyInfo.cs" />
+  </ItemGroup>
+
+  <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+
+  <!--
+    构建后自动部署到 EPLAN 的 Bin 目录。
+
+    为什么必须自动部署：EPLAN 只从 Bin 目录加载插件程序集。
+    之前 Debug|x64（VS 里 F5）与 Release|x64（命令行）输出到两个不同路径，
+    而 Bin 里一直留着一份旧的副本，结果新加的 Action 不在被加载的 dll 里，
+    菜单项就变成灰色的，且不会有任何日志。
+
+    ContinueOnError="true"：EPLAN 运行时 dll 被占用，复制会失败；
+    此时构建立即报错会打断开发流程，所以只告警不中断，退出 EPLAN 后重新生成即可。
+  -->
+  <Target Name="DeployAddinToEplan"
+          AfterTargets="Build"
+          Condition="'$(Platform)' == 'x64'">
+    <Copy SourceFiles="$(TargetPath)"
+          DestinationFolder="$(EplanBinDir)"
+          ContinueOnError="true"
+          SkipUnchangedFiles="false" />
+  </Target>
+</Project>
