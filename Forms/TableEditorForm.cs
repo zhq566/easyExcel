@@ -717,13 +717,17 @@ namespace EasyExcelTool.Forms
                 return;
             }
 
+            // 状态栏空间有限，只在真正有历史时才提撤销，平时只留输入提示。
+            string hint = _canvas.CanUndo ? "    Ctrl+Z 撤销 / Ctrl+Y 重做" : string.Empty;
             string text = string.Format(
-                "{0} 行 × {1} 列    总尺寸 {2:0.#} × {3:0.#} mm    缩放 {4:0}%",
+                "{0} 行 × {1} 列    总尺寸 {2:0.#} × {3:0.#} mm    缩放 {4:0}%"
+                + "    单击后直接打字即覆盖，双击或 F2 编改原内容{5}",
                 model.RowCount,
                 model.ColumnCount,
                 model.TotalWidth,
                 model.TotalHeight,
-                _canvas.ZoomScale * 100.0);
+                _canvas.ZoomScale * 100.0,
+                hint);
 
             if (_canvas.HasSelection)
             {
@@ -824,6 +828,27 @@ namespace EasyExcelTool.Forms
             }
 
             CellRange range = _canvas.Selection;
+
+            // NumericUpDown 的上下箭头每动一格就触发一次 Changed。
+            // 值没变（比如被 RefreshInfo 回写一次）就不该占一步撤销。
+            bool changed = false;
+            for (int c = range.Column1; c <= range.Column2 && c < model.ColumnCount; c++)
+            {
+                if (Math.Abs(model.ColumnWidths[c] - value) > 1e-6)
+                {
+                    changed = true;
+                    break;
+                }
+            }
+
+            if (!changed)
+            {
+                return;
+            }
+
+            // 这里是用户用属性面板改列宽，属于一次独立编辑，先压撤销快照。
+            _canvas.PushUndoSnapshot();
+
             for (int c = range.Column1; c <= range.Column2 && c < model.ColumnCount; c++)
             {
                 model.ColumnWidths[c] = value;
@@ -852,6 +877,24 @@ namespace EasyExcelTool.Forms
             }
 
             CellRange range = _canvas.Selection;
+
+            bool changed = false;
+            for (int r = range.Row1; r <= range.Row2 && r < model.RowCount; r++)
+            {
+                if (Math.Abs(model.RowHeights[r] - value) > 1e-6)
+                {
+                    changed = true;
+                    break;
+                }
+            }
+
+            if (!changed)
+            {
+                return;
+            }
+
+            _canvas.PushUndoSnapshot();
+
             for (int r = range.Row1; r <= range.Row2 && r < model.RowCount; r++)
             {
                 model.RowHeights[r] = value;
@@ -874,9 +917,16 @@ namespace EasyExcelTool.Forms
             }
 
             double value = (double)_cellFontBox.Value;
+            double target = value <= 0.0 ? CellModel.InheritFontHeight : value;
             ApplyToSelectedCells(model, delegate(CellModel cell)
             {
-                cell.FontHeight = value <= 0.0 ? CellModel.InheritFontHeight : value;
+                if (Math.Abs(cell.FontHeight - target) < 1e-6)
+                {
+                    return false;
+                }
+
+                cell.FontHeight = target;
+                return true;
             });
         }
 
@@ -894,7 +944,16 @@ namespace EasyExcelTool.Forms
             }
 
             bool bold = _cellBoldBox.Checked;
-            ApplyToSelectedCells(model, delegate(CellModel cell) { cell.Bold = bold; });
+            ApplyToSelectedCells(model, delegate(CellModel cell)
+            {
+                if (cell.Bold == bold)
+                {
+                    return false;
+                }
+
+                cell.Bold = bold;
+                return true;
+            });
         }
 
         private void OnCellItalicChanged(object sender, EventArgs e)
@@ -911,15 +970,37 @@ namespace EasyExcelTool.Forms
             }
 
             bool italic = _cellItalicBox.Checked;
-            ApplyToSelectedCells(model, delegate(CellModel cell) { cell.Italic = italic; });
+            ApplyToSelectedCells(model, delegate(CellModel cell)
+            {
+                if (cell.Italic == italic)
+                {
+                    return false;
+                }
+
+                cell.Italic = italic;
+                return true;
+            });
         }
 
-        /// <summary>把改动应用到选区内所有真正的格子（跳过多余的合并占位格）。</summary>
-        private void ApplyToSelectedCells(TableModel model, Action<CellModel> apply)
+        /// <summary>
+        /// 把改动应用到选区内所有真正的格子（跳过多余的合并占位格）。
+        /// <para>
+        /// <paramref name="apply"/> 只在<b>值确实不同</b>时才写回并返回 <c>true</c>，
+        /// 相同就返回 <c>false</c> 不做任何修改。
+        /// </para>
+        /// <para>
+        /// 全部格子都没变时什么也不做、不占撤销步——数值框被 <see cref="RefreshInfo"/>
+        /// 回写、或用户把开关拨回原位，都不该让用户按一次 Ctrl+Z 却像没反应。
+        /// </para>
+        /// </summary>
+        private void ApplyToSelectedCells(TableModel model, Func<CellModel, bool> apply)
         {
             CellRange range = _canvas.Selection;
-            bool changed = false;
 
+            // 快照必须在改动之前取，所以先克隆一份；没变化就把它丢掉。
+            TableModel before = model.Clone();
+
+            bool changed = false;
             for (int r = range.Row1; r <= range.Row2; r++)
             {
                 for (int c = range.Column1; c <= range.Column2; c++)
@@ -930,20 +1011,20 @@ namespace EasyExcelTool.Forms
                     }
 
                     CellModel cell = model.GetCell(r, c);
-                    if (cell == null)
+                    if (cell != null && apply(cell))
                     {
-                        continue;
+                        changed = true;
                     }
-
-                    apply(cell);
-                    changed = true;
                 }
             }
 
-            if (changed)
+            if (!changed)
             {
-                _canvas.NotifyModelChanged();
+                return;
             }
+
+            _canvas.PushSnapshot(before);
+            _canvas.NotifyModelChanged();
         }
 
         private void OnFontIndexChanged(object sender, EventArgs e)
@@ -971,6 +1052,7 @@ namespace EasyExcelTool.Forms
                 return;
             }
 
+            _canvas.PushUndoSnapshot();
             model.Style.FontIndex = index;
             _canvas.NotifyModelChanged();
         }
@@ -988,6 +1070,7 @@ namespace EasyExcelTool.Forms
                 return;
             }
 
+            _canvas.PushUndoSnapshot();
             model.Style.LineWidth = (double)_lineWidthBox.Value;
             _canvas.NotifyModelChanged();
         }
@@ -1027,6 +1110,7 @@ namespace EasyExcelTool.Forms
                 return;
             }
 
+            _canvas.PushUndoSnapshot();
             model.Style.LayerName = name;
             _canvas.NotifyModelChanged();
         }
@@ -1079,6 +1163,8 @@ namespace EasyExcelTool.Forms
             }
 
             incoming.EnsureConsistent();
+            // 快照要在替换之前压栈，撤销时才能回到替换前的表。
+            _canvas.PushUndoSnapshot();
             _canvas.Model = incoming;
             RefreshInfo();
 
@@ -1150,6 +1236,8 @@ namespace EasyExcelTool.Forms
             }
 
             _canvas.Model = model;
+            // 整张表换掉了，旧的历史快照已经对不上，直接清空。
+            _canvas.ClearHistory();
             RefreshInfo();
         }
 
@@ -1233,10 +1321,9 @@ namespace EasyExcelTool.Forms
             int index = _canvas.HasSelection ? range.Row1 : model.RowCount;
             double height = AverageRowHeight(model);
 
-            if (!model.InsertRow(index, height))
-            {
-                return;
-            }
+            // index 来自选区或表尾，必然合法，InsertRow 不会失败。
+            _canvas.PushUndoSnapshot();
+            model.InsertRow(index, height);
 
             _canvas.NotifyModelChanged();
             _canvas.SelectRange(index, range.Column1, index, range.Column2);
@@ -1274,6 +1361,7 @@ namespace EasyExcelTool.Forms
                 }
             }
 
+            _canvas.PushUndoSnapshot();
             for (int i = 0; i < removeCount; i++)
             {
                 model.RemoveRow(range.Row1);
@@ -1297,10 +1385,9 @@ namespace EasyExcelTool.Forms
             int index = _canvas.HasSelection ? range.Column1 : model.ColumnCount;
             double width = AverageColumnWidth(model);
 
-            if (!model.InsertColumn(index, width))
-            {
-                return;
-            }
+            // index 来自选区或表尾，必然合法，InsertColumn 不会失败。
+            _canvas.PushUndoSnapshot();
+            model.InsertColumn(index, width);
 
             _canvas.NotifyModelChanged();
             _canvas.SelectRange(range.Row1, index, range.Row2, index);
@@ -1338,6 +1425,7 @@ namespace EasyExcelTool.Forms
                 }
             }
 
+            _canvas.PushUndoSnapshot();
             for (int i = 0; i < removeCount; i++)
             {
                 model.RemoveColumn(range.Column1);
@@ -1425,8 +1513,12 @@ namespace EasyExcelTool.Forms
                 }
             }
 
+            // Merge 内部会先做合法性检查，可能失败；先克隆一份，
+            // 真合并成功了才压栈，失败就不占撤销步。
+            TableModel before = model.Clone();
             if (model.Merge(range.Row1, range.Column1, range.Row2, range.Column2))
             {
+                _canvas.PushSnapshot(before);
                 _canvas.NotifyModelChanged();
                 _canvas.SelectRange(range.Row1, range.Column1, range.Row2, range.Column2);
             }
@@ -1455,6 +1547,12 @@ namespace EasyExcelTool.Forms
                 if (merge.Column > range.Column2 || merge.LastColumn < range.Column1)
                 {
                     continue;
+                }
+
+                // 只在真正要拆第一处时才压快照，避免"点了但没变化"白占一步。
+                if (!changed)
+                {
+                    _canvas.PushUndoSnapshot();
                 }
 
                 model.Merges.RemoveAt(i);
@@ -1498,7 +1596,16 @@ namespace EasyExcelTool.Forms
             }
 
             CellRange range = _canvas.Selection;
+
+            // 已经等宽时"均分"什么都不会变，压快照只会让 Ctrl+Z 白按一次。
+            TableModel before = model.Clone();
             TableLayout.DistributeColumns(model, range.Column1, range.Column2);
+            if (!_canvas.HasModelChangedSince(before))
+            {
+                return;
+            }
+
+            _canvas.PushSnapshot(before);
             _canvas.NotifyModelChanged();
             _canvas.SelectRange(range.Row1, range.Column1, range.Row2, range.Column2);
         }
@@ -1512,7 +1619,15 @@ namespace EasyExcelTool.Forms
             }
 
             CellRange range = _canvas.Selection;
+
+            TableModel before = model.Clone();
             TableLayout.DistributeRows(model, range.Row1, range.Row2);
+            if (!_canvas.HasModelChangedSince(before))
+            {
+                return;
+            }
+
+            _canvas.PushSnapshot(before);
             _canvas.NotifyModelChanged();
             _canvas.SelectRange(range.Row1, range.Column1, range.Row2, range.Column2);
         }
@@ -1525,6 +1640,15 @@ namespace EasyExcelTool.Forms
                 return;
             }
 
+            // 整表本来就一个字都没有时，弹确认再压一步空快照纯属浪费，
+            // 用户按 Ctrl+Z 还会以为功能坏了。先探一遍。
+            if (!HasAnyContent(model))
+            {
+                MessageBox.Show(this, "所有单元格本来就是空的。", "清空内容",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
             string question = "清除所有单元格的文字内容？行列结构与合并关系会保留。";
             if (MessageBox.Show(this, question, "清空内容",
                     MessageBoxButtons.YesNo, MessageBoxIcon.Question,
@@ -1533,6 +1657,7 @@ namespace EasyExcelTool.Forms
                 return;
             }
 
+            _canvas.PushUndoSnapshot();
             for (int r = 0; r < model.RowCount; r++)
             {
                 TableRow row = model.Rows[r];
@@ -1661,6 +1786,8 @@ namespace EasyExcelTool.Forms
             }
 
             loaded.EnsureConsistent();
+            // 载入模板也是整表替换，但用户可能只是想试试看，留一步撤销更友好。
+            _canvas.PushUndoSnapshot();
             _canvas.Model = loaded;
             RefreshInfo();
         }

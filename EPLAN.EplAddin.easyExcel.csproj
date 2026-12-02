@@ -106,6 +106,7 @@
 
   <ItemGroup>
     <Compile Include="AddIn.cs" />
+    <Compile Include="Actions\EditTableAction.cs" />
     <Compile Include="Actions\InsertTableAction.cs" />
     <Compile Include="Forms\GridCanvas.cs" />
     <Compile Include="Forms\TableEditorForm.cs" />
@@ -114,10 +115,12 @@
     <Compile Include="Probe\ApiProbeAction.cs" />
     <Compile Include="Services\ClipboardParser.cs" />
     <Compile Include="Services\DiagnosticLogger.cs" />
+    <Compile Include="Services\EplanTextReader.cs" />
     <Compile Include="Services\MacroInserter.cs" />
     <Compile Include="Services\PlacementPlanner.cs" />
     <Compile Include="Services\TableBuilder.cs" />
     <Compile Include="Services\TableLayout.cs" />
+    <Compile Include="Services\TableRecognizer.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
   </ItemGroup>
 

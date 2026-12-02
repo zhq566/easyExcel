@@ -13,12 +13,16 @@ namespace EasyExcelTool
     /// 界面入口只能通过 <see cref="Menu"/>（或 Toolbar）注册。
     /// </para>
     /// <para>
-    /// 正式菜单只有一项：<b>插入表格</b> → <see cref="InsertTableAction"/>。
-    /// 「编辑选中表格」以及它依赖的元数据文字机制<b>已整体移除</b>：
-    /// 那条隐藏元数据文字在 2.9.4 上会显形，在图纸上糊出一串
-    /// <c>##EASYEXCEL##v1|H4sIAAAA…</c> 的乱码。现在优先保证核心功能可用：
-    /// 插入、行高列宽拖动、自动编号、Excel 粘贴、字体选择。
-    /// 插入后要改内容，整组删掉重新插入即可。
+    /// 正式菜单两项：
+    /// <b>插入表格</b> → <see cref="InsertTableAction"/>，
+    /// <b>编辑选中表格</b> → <see cref="EditTableAction"/>。
+    /// </para>
+    /// <para>
+    /// 「编辑选中表格」<b>不再依赖隐藏元数据文字</b>。早期版本把表格模型序列化后
+    /// 塞进一条隐藏文字，指望编辑时读回来；那条文字在 2.9.4 上会显形，在图纸上糊出
+    /// <c>##EASYEXCEL##v1|H4sIAAAA…</c> 的乱码，该机制已整体删除。
+    /// 现在的做法是<b>直接读选中的图元</b>，把线和文字反算回表格结构
+    /// （<see cref="TableRecognizer"/>），因此图纸上不会有任何隐藏内容。
     /// </para>
     /// <para>
     /// 第 2 步用的「表格 API 探针」（<c>Probe/ApiProbeAction</c>）已完成使命，
@@ -28,6 +32,8 @@ namespace EasyExcelTool
     public class AddIn : IEplAddIn
     {
         private const string InsertTableMenuText = "插入表格";
+
+        private const string EditTableMenuText = "编辑选中表格";
 
         /// <summary>
         /// 持有的 <see cref="Menu"/> 实例，故意<b>不</b> Dispose。
@@ -67,7 +73,13 @@ namespace EasyExcelTool
 
         public bool OnInitGui()
         {
-            RegisterInsertMenu();
+            RegisterMenu(InsertTableMenuText, InsertTableAction.ActionName);
+            RegisterMenu(EditTableMenuText, EditTableAction.ActionName);
+
+            DiagnosticLogger.Info("菜单注册完毕。若菜单项显示为灰色，说明 EPLAN 没有登记对应的动作："
+                + "升级 DLL 后必须先在「工具 → API 附加模块」里卸载再重新加载本插件（否则新动作不会被登记），"
+                + "也可以直接执行动作名 Action_EasyExcelInsertTable / Action_EasyExcelEditTable 验证动作是否存在。");
+
             return true;
         }
 
@@ -76,6 +88,15 @@ namespace EasyExcelTool
             try
             {
                 Menu().RemoveMenuItem(InsertTableMenuText, InsertTableAction.ActionName);
+            }
+            catch
+            {
+                // 卸载时菜单项不存在属于正常情况
+            }
+
+            try
+            {
+                Menu().RemoveMenuItem(EditTableMenuText, EditTableAction.ActionName);
             }
             catch
             {
@@ -102,7 +123,7 @@ namespace EasyExcelTool
         }
 
         /// <summary>
-        /// 注册「插入表格」菜单项。
+        /// 注册一个「菜单文本 → 动作名」的菜单项。
         /// <para>
         /// 用最简重载 <c>AddMenuItem(text, actionName)</c>：命令 ID 交给 EPLAN 自动分配。
         /// 之前为了"修灰菜单"改成显式 commandId + 注册后自检 + 失败重试，
@@ -114,12 +135,16 @@ namespace EasyExcelTool
         /// （ID 与新版不同，同名）。直接 Add 会因重复而失败，所以这里先无条件删一次
         /// （项不存在会抛异常，忽略即可），再加。
         /// </para>
+        /// <para>
+        /// 两个菜单项各自独立注册：一项失败不能拖累另一项，
+        /// 所以 try/catch 放在方法内部而不是调用处。
+        /// </para>
         /// </summary>
-        private static void RegisterInsertMenu()
+        private static void RegisterMenu(string menuText, string actionName)
         {
             try
             {
-                Menu().RemoveMenuItem(InsertTableMenuText, InsertTableAction.ActionName);
+                Menu().RemoveMenuItem(menuText, actionName);
             }
             catch
             {
@@ -128,16 +153,16 @@ namespace EasyExcelTool
 
             try
             {
-                Menu().AddMenuItem(InsertTableMenuText, InsertTableAction.ActionName);
-                DiagnosticLogger.Info("菜单已注册：" + InsertTableMenuText
-                    + " → " + InsertTableAction.ActionName
+                Menu().AddMenuItem(menuText, actionName);
+                DiagnosticLogger.Info("菜单已注册：" + menuText
+                    + " → " + actionName
                     + "（最简重载，commandId 由 EPLAN 分配）");
             }
             catch (Exception ex)
             {
-                DiagnosticLogger.Error("菜单注册失败：" + InsertTableMenuText
+                DiagnosticLogger.Error("菜单注册失败：" + menuText
                     + " → " + ex.Message
-                    + "。可绕过菜单直接执行动作名：" + InsertTableAction.ActionName);
+                    + "。可绕过菜单直接执行动作名：" + actionName);
             }
         }
     }
