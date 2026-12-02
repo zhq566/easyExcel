@@ -47,6 +47,10 @@ namespace EasyExcelTool.Actions
         {
             Name = ActionName;
             Ordinal = 20;
+
+            // 见 EditTableAction.OnRegister 的说明：动作登记与菜单注册是两件事，
+            // 分开记录才能在出问题时分辨是哪一步没成。
+            DiagnosticLogger.Info("动作已登记：" + ActionName + "（Ordinal " + Ordinal + "）");
             return true;
         }
 

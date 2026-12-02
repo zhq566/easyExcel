@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using EasyExcelTool.Models;
 using EasyExcelTool.Services;
@@ -132,6 +133,44 @@ namespace EasyExcelTool.Forms
         private int _editBoundaryIndex = -1;
 
         private bool _suppressEditCommit;
+
+        /// <summary>
+        /// 撤销栈：每项是一份完整模型的深拷贝。
+        /// <para>
+        /// <b>为什么整份快照而不是增量操作</b>：表格编辑器一次改动可能同时碰
+        /// 单元格文字、合并区、列宽数组、行高数组（比如删一列会连带裁掉合并区），
+        /// 增量记录要写十几个逆操作，任何一处漏写都会让撤销把模型改坏。
+        /// 整份 XML 克隆实现简单、绝对正确；表格量级（几十行几列）下
+        /// 每份几 KB，50 步也就几百 KB，完全可接受。
+        /// </para>
+        /// </summary>
+        private readonly Stack<TableModel> _undoStack = new Stack<TableModel>();
+
+        /// <summary>重做栈。任何新的改动都会清空它，与 Excel 行为一致。</summary>
+        private readonly Stack<TableModel> _redoStack = new Stack<TableModel>();
+
+        private const int MaxUndoDepth = 50;
+
+        /// <summary>
+        /// 正在执行撤销/重做。
+        /// <para>
+        /// 恢复过程中会调用 <see cref="Model"/> 的 setter，那里会
+        /// <c>SelectCell</c> + <c>Invalidate</c>，可能间接触发
+        /// <see cref="RaiseModelChanged"/> 让窗体回写属性控件，
+        /// 若不拦住，撤销本身又会被记成一步新的改动。
+        /// </para>
+        /// </summary>
+        private bool _applyingHistory;
+
+        /// <summary>
+        /// 拖动调尺寸开始时克隆的"改动前"状态。
+        /// <para>
+        /// 压在 <see cref="BeginResizeColumn"/> / <see cref="BeginResizeRow"/> 里，
+        /// 松开鼠标时若宽高真变了才交给 <see cref="PushSnapshot"/>。
+        /// 这样"按一下边界但没拖"不会白占一步撤销。
+        /// </para>
+        /// </summary>
+        private TableModel _resizeSnapshot;
 
         private enum DragMode
         {
@@ -501,18 +540,71 @@ namespace EasyExcelTool.Forms
             ZoomToFit();
         }
 
+        /// <summary>
+        /// 当前选区是否"有且只有一个可编辑目标"。
+        /// <para>
+        /// 判定不能只看 <see cref="CellRange.IsSingleCell"/>：选区压到合并单元格时，
+        /// <see cref="SelectRange"/> 会把它扩展成整个合并区（避免"只选中半个格"），
+        /// 于是行列数变成 2×2 之类，<c>IsSingleCell</c> 为 <c>false</c>。
+        /// 但对用户来说那仍然只是<b>一个</b>格子，打字理应覆盖它。
+        /// 所以这里补上"恰好是一个合并区"这一种合法情况。
+        /// </para>
+        /// </summary>
+        private bool IsEditableSelection()
+        {
+            if (!_hasSelection || _model == null)
+            {
+                return false;
+            }
+
+            if (_selection.IsSingleCell)
+            {
+                return true;
+            }
+
+            // 非单格：只有"整个选区正好等于某一个合并区"时才算一个编辑目标。
+            MergeRegion merge = _model.FindMerge(_selection.Row1, _selection.Column1);
+            if (merge == null)
+            {
+                return false;
+            }
+
+            return merge.Row == _selection.Row1
+                && merge.Column == _selection.Column1
+                && merge.LastRow == _selection.Row2
+                && merge.LastColumn == _selection.Column2;
+        }
+
         /// <summary>开始编辑当前选中的单元格。</summary>
         public void BeginEditSelectedCell()
         {
-            if (!_hasSelection || _selection.IsSingleCell == false)
+            if (!IsEditableSelection())
             {
                 return;
             }
 
+            // BeginEditCell 内部会把合并区成员换算回原点格，所以这里直接传选区左上角即可。
             BeginEditCell(_selection.Row1, _selection.Column1);
         }
 
         public void BeginEditCell(int row, int column)
+        {
+            BeginEditCell(row, column, null);
+        }
+
+        /// <summary>
+        /// 进入单元格编辑。
+        /// <para>
+        /// <paramref name="initialText"/> 为 <c>null</c> 时<b>保留原内容</b>、光标放到末尾，
+        /// 对应 Excel 的"在已有内容上编辑"（双击 / F2 / 回车）。
+        /// 传空串或具体文字时<b>用它覆盖原内容</b>，对应 Excel 的"选中后直接打字"。
+        /// </para>
+        /// <para>
+        /// 注意光标一律落在末尾，<b>不</b>整段选中：整段选中会让"只想改一个字"变成
+        /// "一不小心全部重打"，这正是原来双击编辑用起来别扭的地方。
+        /// </para>
+        /// </summary>
+        public void BeginEditCell(int row, int column, string initialText)
         {
             if (_model == null)
             {
@@ -541,13 +633,14 @@ namespace EasyExcelTool.Forms
             MmRect rect = TableLayout.GetCellRect(_model, row, column);
             Rectangle box = ToPixels(rect);
             _editBox.Bounds = Rectangle.Inflate(box, -3, -3);
-            _editBox.Text = cell.Text ?? string.Empty;
+            _editBox.Text = initialText != null ? initialText : (cell.Text ?? string.Empty);
             _editBox.ReadOnly = false;
             _editBox.TextAlign = ToTextAlign(cell.HorizontalAlignment);
             _editBox.Visible = true;
             _editBox.BringToFront();
             _editBox.Focus();
-            _editBox.SelectAll();
+            _editBox.SelectionStart = _editBox.TextLength;
+            _editBox.SelectionLength = 0;
         }
 
         public void CancelEdit()
@@ -580,6 +673,225 @@ namespace EasyExcelTool.Forms
             }
 
             CommitEdit();
+        }
+
+        #endregion
+
+        #region 撤销 / 重做
+
+        /// <summary>当前是否还有可撤销的改动。</summary>
+        public bool CanUndo
+        {
+            get { return _undoStack.Count > 0; }
+        }
+
+        /// <summary>当前是否还有可重做的改动。</summary>
+        public bool CanRedo
+        {
+            get { return _redoStack.Count > 0; }
+        }
+
+        /// <summary>
+        /// 在任何<b>会改变模型</b>的操作之前调用，把当前状态压进撤销栈。
+        /// <para>
+        /// 顺序必须是"先存快照，再改模型"：存的是改动<b>之前</b>的样子，
+        /// 撤销时整份换回去即可，不需要知道用户具体做了什么。
+        /// </para>
+        /// <para>
+        /// 一次操作里可能连续调用两次（比如粘贴先改文字、再改列宽），
+        /// 内容相同就不重复压栈，否则撤销要按好几次才有反应。
+        /// </para>
+        /// </summary>
+        public void PushUndoSnapshot()
+        {
+            if (_model == null || _applyingHistory)
+            {
+                return;
+            }
+
+            TableModel snapshot = _model.Clone();
+            if (snapshot == null)
+            {
+                return;
+            }
+
+            if (_undoStack.Count > 0 && SameModel(_undoStack.Peek(), snapshot))
+            {
+                return;
+            }
+
+            PushSnapshotCore(snapshot);
+        }
+
+        /// <summary>
+        /// 压入一份<b>调用方已经克隆好</b>的旧状态。
+        /// <para>
+        /// 用于"改动能否成功还不知道"的场合（比如合并单元格可能因非法而失败）：
+        /// 调用方先在改动<b>前</b>克隆一份，改动成功后再交给这里，失败就丢掉。
+        /// </para>
+        /// </summary>
+        public void PushSnapshot(TableModel snapshot)
+        {
+            if (snapshot == null || _applyingHistory)
+            {
+                return;
+            }
+
+            PushSnapshotCore(snapshot);
+        }
+
+        private void PushSnapshotCore(TableModel snapshot)
+        {
+            if (_undoStack.Count > 0 && SameModel(_undoStack.Peek(), snapshot))
+            {
+                return;
+            }
+
+            _undoStack.Push(snapshot);
+            _redoStack.Clear();
+
+            // 超过上限时丢掉最老的一份。Stack 只能从顶部弹，整体倒出来再重建。
+            if (_undoStack.Count > MaxUndoDepth)
+            {
+                TableModel[] keep = _undoStack.ToArray(); // 顶部在前
+                _undoStack.Clear();
+                for (int i = MaxUndoDepth - 1; i >= 0; i--)
+                {
+                    _undoStack.Push(keep[i]);
+                }
+            }
+        }
+
+        /// <summary>撤销一步。没有可撤销内容时静默返回 <c>false</c>。</summary>
+        public bool Undo()
+        {
+            if (_model == null || _undoStack.Count == 0)
+            {
+                return false;
+            }
+
+            TableModel current = _model.Clone();
+            TableModel previous = _undoStack.Pop();
+            if (previous == null)
+            {
+                return false;
+            }
+
+            if (current != null)
+            {
+                _redoStack.Push(current);
+            }
+
+            ApplyHistorySnapshot(previous);
+            return true;
+        }
+
+        /// <summary>重做一步。</summary>
+        public bool Redo()
+        {
+            if (_model == null || _redoStack.Count == 0)
+            {
+                return false;
+            }
+
+            TableModel current = _model.Clone();
+            TableModel next = _redoStack.Pop();
+            if (next == null)
+            {
+                return false;
+            }
+
+            if (current != null)
+            {
+                _undoStack.Push(current);
+            }
+
+            ApplyHistorySnapshot(next);
+            return true;
+        }
+
+        /// <summary>
+        /// 当前模型是否与 <paramref name="before"/> 不同。
+        /// <para>
+        /// 给"改完才知道有没有变化"的操作（均分列宽/行高）用：先克隆一份，
+        /// 改完比较，没变就直接返回、不占撤销步。
+        /// </para>
+        /// </summary>
+        public bool HasModelChangedSince(TableModel before)
+        {
+            if (before == null || _model == null)
+            {
+                return true;
+            }
+
+            return !SameModel(before, _model);
+        }
+
+        /// <summary>清空撤销/重做栈（整张表被换掉的场合用，比如"新建表格"）。</summary>
+        public void ClearHistory()
+        {
+            _undoStack.Clear();
+            _redoStack.Clear();
+        }
+
+        /// <summary>
+        /// 把快照换回画布。
+        /// <para>
+        /// <b>不走 <see cref="Model"/> 的 setter</b>：那个 setter 会把滚动归零并重跑
+        /// <c>ZoomToFit</c>，撤销一步视野就跳一次，40 步撤销下来根本看不清在改什么。
+        /// 这里只在原地换模型，缩放比例与滚动位置都保留。
+        /// </para>
+        /// <para>
+        /// 快照必须再克隆一份再交给画布：栈里那份还要留给重做用，
+        /// 直接挂上去的话后续编辑会把历史记录一起改掉。
+        /// </para>
+        /// </summary>
+        private void ApplyHistorySnapshot(TableModel snapshot)
+        {
+            int row = _hasSelection ? _selection.Row1 : 0;
+            int column = _hasSelection ? _selection.Column1 : 0;
+
+            _applyingHistory = true;
+            try
+            {
+                TableModel restored = snapshot.Clone();
+                if (restored == null)
+                {
+                    return;
+                }
+
+                _model = restored;
+                _model.EnsureConsistent();
+
+                // 行列数可能变少，选区要重新夹紧；顺带让被撤销的格子回到视野里。
+                SelectRange(row, column, row, column);
+                EnsureCellVisible(_selection.Row1, _selection.Column1);
+
+                // 通知必须留在 _applyingHistory 为 true 的范围内：
+                // 窗体会据此回写属性面板上的列宽/行高/字体等控件，
+                // 那些控件的 ValueChanged / CheckedChanged 一旦漏进去，
+                // 就会在撤销过程中又压进一份"撤销后的状态"，把历史搅乱。
+                RaiseModelChanged();
+
+                Invalidate();
+            }
+            finally
+            {
+                _applyingHistory = false;
+            }
+        }
+
+        /// <summary>比较两份模型的序列化文本是否相同。序列化拿不到文本时按"不同"处理。</summary>
+        private static bool SameModel(TableModel a, TableModel b)
+        {
+            string left = TableStore.ToXmlString(a);
+            string right = TableStore.ToXmlString(b);
+            if (left == null || right == null)
+            {
+                return false;
+            }
+
+            return string.Equals(left, right, StringComparison.Ordinal);
         }
 
         #endregion
@@ -1062,6 +1374,13 @@ namespace EasyExcelTool.Forms
 
             if (_dragMode == DragMode.ResizeColumn || _dragMode == DragMode.ResizeRow)
             {
+                // 按下时克隆的那份，只有宽度/高度真变了才值得占一步撤销。
+                if (_resizeSnapshot != null && HasModelChangedSince(_resizeSnapshot))
+                {
+                    PushSnapshot(_resizeSnapshot);
+                }
+
+                _resizeSnapshot = null;
                 RaiseModelChanged();
             }
 
@@ -1404,6 +1723,12 @@ namespace EasyExcelTool.Forms
                 return;
             }
 
+            // 拖动过程中 ApplyColumnResize 会被高频调用，快照只在按下这一刻取一次，
+            // 否则一次拖动会压出上百步撤销。
+            // 但"按下去却没拖动"也很常见（只是点了一下边界），所以先只克隆，
+            // 真正松开时由 OnMouseUp 判断有没有变化，再决定要不要入栈。
+            _resizeSnapshot = _model.Clone();
+
             _dragMode = DragMode.ResizeColumn;
             _dragBoundaryIndex = boundaryIndex;
             _dragStartPixel = mouseX;
@@ -1447,6 +1772,9 @@ namespace EasyExcelTool.Forms
             {
                 return;
             }
+
+            // 同列宽：按下时只克隆，松开时再决定要不要入栈。
+            _resizeSnapshot = _model.Clone();
 
             _dragMode = DragMode.ResizeRow;
             _dragBoundaryIndex = boundaryIndex;
@@ -1593,6 +1921,13 @@ namespace EasyExcelTool.Forms
                 return;
             }
 
+            // 内容没变就不该占一步撤销（点进去又点出来是最常见的误触）。
+            // 这里先比一次，真正改动前才压快照。
+            if (IsEditChanged())
+            {
+                PushUndoSnapshot();
+            }
+
             _suppressEditCommit = true;
             try
             {
@@ -1646,6 +1981,59 @@ namespace EasyExcelTool.Forms
             }
 
             _model.ColumnWidths[column] = value;
+        }
+
+        /// <summary>
+        /// 当前编辑框里的内容是否与模型不同。
+        /// <para>
+        /// 用来避免"点进格子又原样离开"也占掉一步撤销。
+        /// 尺寸编辑（列宽/行高）同样适用：数字没改就不记历史。
+        /// </para>
+        /// </summary>
+        private bool IsEditChanged()
+        {
+            if (_model == null || _editBox == null)
+            {
+                return false;
+            }
+
+            switch (_editMode)
+            {
+                case EditMode.Cell:
+                {
+                    CellModel cell = _model.GetCell(_editRow, _editColumn);
+                    if (cell == null)
+                    {
+                        return false;
+                    }
+
+                    return !string.Equals(cell.Text ?? string.Empty, _editBox.Text ?? string.Empty, StringComparison.Ordinal);
+                }
+
+                case EditMode.ColumnWidth:
+                {
+                    double value;
+                    if (!TryParseSize(_editBox.Text, out value))
+                    {
+                        return false;
+                    }
+
+                    return Math.Abs(_model.GetColumnWidth(_editBoundaryIndex) - value) > 1e-6;
+                }
+
+                case EditMode.RowHeight:
+                {
+                    double value;
+                    if (!TryParseSize(_editBox.Text, out value))
+                    {
+                        return false;
+                    }
+
+                    return Math.Abs(_model.GetRowHeight(_editBoundaryIndex) - value) > 1e-6;
+                }
+            }
+
+            return false;
         }
 
         private void ApplyRowHeightFromText(int row, string text)
@@ -1731,6 +2119,128 @@ namespace EasyExcelTool.Forms
 
         #endregion
 
+        #region 直接输入（Excel 风格）
+
+        /// <summary>WM_CHAR：按键经键盘布局与输入法转换之后得到的字符。</summary>
+        private const int WmChar = 0x0102;
+
+        /// <summary>WM_IME_CHAR：输入法组合完成后回填的字符（DBCS 下一个汉字会拆成两条消息）。</summary>
+        private const int WmImeChar = 0x0286;
+
+        /// <summary>
+        /// 拦截字符消息，实现 Excel 的"选中后直接打字就覆盖原内容"。
+        /// <para>
+        /// 为什么放在 <see cref="WndProc"/> 而不是 <c>OnKeyDown</c>：
+        /// <c>OnKeyDown</c> 拿到的是虚拟键码（字母是 <c>Keys.A</c>），
+        /// 换成字符还要自己处理 Shift、大写锁、键盘布局；
+        /// 而 <c>WM_CHAR</c> 是系统已经转换好的字符，直接可用。
+        /// 另外字母键在 <see cref="IsInputKey"/> 里返回 <c>false</c>，
+        /// 不会进 <c>OnKeyDown</c>，但仍会产生 <c>WM_CHAR</c>，所以这条路径是通的。
+        /// </para>
+        /// <para>
+        /// 返回值语义见 <see cref="TryBeginTypingOver"/>：<c>true</c> 表示"这一下已经当成文字吃掉了"，
+        /// 消息不再往下传，避免控件默认处理再响一声。
+        /// </para>
+        /// </summary>
+        protected override void WndProc(ref Message m)
+        {
+            if ((m.Msg == WmChar || m.Msg == WmImeChar) && TryBeginTypingOver(m.WParam.ToInt32()))
+            {
+                m.Result = IntPtr.Zero;
+                return;
+            }
+
+            base.WndProc(ref m);
+        }
+
+        /// <summary>
+        /// 把一次字符输入转成"覆盖式编辑"。
+        /// <para>
+        /// 只有"单选一个单元格且当前没在编辑"时才接管：多格选区直接打字没有明确目标，
+        /// 交回原有逻辑更安全。
+        /// </para>
+        /// </summary>
+        /// <returns>已接管返回 <c>true</c>，否则返回 <c>false</c> 让消息继续传递。</returns>
+        private bool TryBeginTypingOver(int wParam)
+        {
+            if (_model == null || !_hasSelection || _editMode != EditMode.None)
+            {
+                return false;
+            }
+
+            // 注意不能用 IsSingleCell：合并单元格被 SelectRange 扩展成整个区块后
+            // 行列数不再为 1，但它依然是"一个"编辑目标，打字应当覆盖它。
+            if (!IsEditableSelection())
+            {
+                return false;
+            }
+
+            char ch = (char)(wParam & 0xFFFF);
+
+            // 控制字符（Ctrl 组合键、回车、Tab、退格、Esc）不是文字输入，交给原键盘逻辑。
+            if (ch < ' ' || ch == '\u007F')
+            {
+                return false;
+            }
+
+            // 输入法开着、且这一下是字母时，这个字母只是拼音的起头，并不是用户要写入的内容
+            // （真正的中文会在组合完成后才进编辑框）。此时若把字母原样填进去，
+            // 提交后就会残留成"c测试"这样的多余字符，所以只清空内容、交出焦点。
+            // 数字和标点不会被输入法拿去组字，照常当作内容写进去。
+            if (IsImeActive() && IsAsciiLetter(ch))
+            {
+                BeginEditCell(_selection.Row1, _selection.Column1, string.Empty);
+                return true;
+            }
+
+            // 其余情况：这个字符就是用户要输入的第一个字，直接覆盖原内容。
+            BeginEditCell(_selection.Row1, _selection.Column1, ch.ToString());
+            return true;
+        }
+
+        private static bool IsAsciiLetter(char ch)
+        {
+            return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+        }
+
+        [DllImport("imm32.dll")]
+        private static extern IntPtr ImmGetContext(IntPtr hWnd);
+
+        [DllImport("imm32.dll")]
+        private static extern bool ImmGetOpenStatus(IntPtr himc);
+
+        [DllImport("imm32.dll")]
+        private static extern bool ImmReleaseContext(IntPtr hWnd, IntPtr himc);
+
+        /// <summary>本窗口的输入法是否处于打开状态（中文等）。取不到时按"未打开"处理。</summary>
+        private bool IsImeActive()
+        {
+            try
+            {
+                IntPtr himc = ImmGetContext(Handle);
+                if (himc == IntPtr.Zero)
+                {
+                    return false;
+                }
+
+                try
+                {
+                    return ImmGetOpenStatus(himc);
+                }
+                finally
+                {
+                    ImmReleaseContext(Handle, himc);
+                }
+            }
+            catch
+            {
+                // imm32 不可用（极少数精简环境）时退化成直接输入，不影响主流程。
+                return false;
+            }
+        }
+
+        #endregion
+
         #region 键盘
 
         protected override bool IsInputKey(Keys keyData)
@@ -1747,7 +2257,63 @@ namespace EasyExcelTool.Forms
                     return true;
             }
 
+            // Excel 风格"直接打字覆盖"的前提：这些字符键必须先被当成"输入键"。
+            // 若这里返回 false，WinForms 会把字母/数字/符号当成导航命令处理，
+            // 系统压根不会为它们生成 WM_CHAR，WndProc 那边就永远等不到消息。
+            // 带 Ctrl / Alt 的组合键不算输入（Ctrl+A 全选、Ctrl+C 复制要照旧），
+            // 所以只在没有任何修饰键时接管。
+            if (_model != null
+                && _hasSelection
+                && IsEditableSelection()
+                && _editMode == EditMode.None
+                && (keyData & (Keys.Control | Keys.Alt)) == Keys.None
+                && IsTypingKey(keyData & Keys.KeyCode))
+            {
+                return true;
+            }
+
+            // Ctrl+Z / Ctrl+Y 也要落到 OnKeyDown：默认它们会被当成菜单快捷键，
+            // 直接被 Form 的 KeyPreview 或控件链吃掉，画布收不到。
+            // 这里不能排除 Shift：Ctrl+Shift+Z 也是重做，得放进来交给 OnKeyDown 判断；
+            // 只排除 Alt（Alt+Ctrl+Z 之类交给系统）。
+            // Ctrl+C / Ctrl+V / Ctrl+A 仍交给默认处理（TextBox 与窗体的既有行为）。
+            Keys key = keyData & Keys.KeyCode;
+            if ((keyData & Keys.Control) == Keys.Control
+                && (keyData & Keys.Alt) == Keys.None
+                && (key == Keys.Z || key == Keys.Y))
+            {
+                return true;
+            }
+
             return base.IsInputKey(keyData);
+        }
+
+        /// <summary>粗筛"可能产生字符的键"：字母、主键盘与小键盘数字、空格、标点符号键。</summary>
+        private static bool IsTypingKey(Keys key)
+        {
+            if (key >= Keys.A && key <= Keys.Z)
+            {
+                return true;
+            }
+
+            if (key >= Keys.D0 && key <= Keys.D9)
+            {
+                return true;
+            }
+
+            if (key >= Keys.NumPad0 && key <= Keys.NumPad9)
+            {
+                return true;
+            }
+
+            // Oem1(0xBA) … OemBackslash(0xE2) 覆盖 - = [ ] \ ; ' , . / ` 这些符号键，
+            // 中间几个未定义的码位不会真的出现在 keyData 里，一并放行没有副作用。
+            if (key >= Keys.Oem1 && key <= Keys.OemBackslash)
+            {
+                return true;
+            }
+
+            return key == Keys.Space;
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
@@ -1757,6 +2323,27 @@ namespace EasyExcelTool.Forms
             if (_model == null || _editMode != EditMode.None)
             {
                 return;
+            }
+
+            // Ctrl+Z / Ctrl+Y 先判断，避免掉进下面的 switch 当成普通键。
+            if (e.Control && !e.Alt)
+            {
+                if (e.KeyCode == Keys.Z && !e.Shift)
+                {
+                    Undo();
+                    e.Handled = true;
+                    e.SuppressKeyPress = true;
+                    return;
+                }
+
+                // Ctrl+Shift+Z 与 Ctrl+Y 都当重做，两种习惯都照顾。
+                if (e.KeyCode == Keys.Y || (e.KeyCode == Keys.Z && e.Shift))
+                {
+                    Redo();
+                    e.Handled = true;
+                    e.SuppressKeyPress = true;
+                    return;
+                }
             }
 
             switch (e.KeyCode)
@@ -1796,11 +2383,14 @@ namespace EasyExcelTool.Forms
 
         private void ClearSelectionText()
         {
-            if (!_hasSelection)
+            if (!_hasSelection || _model == null)
             {
                 return;
             }
 
+            // 先把要清的格子收集起来。选区本来就全空时直接返回，
+            // 否则按一下 Delete 就白占一步撤销，用户按 Ctrl+Z 会"没反应"。
+            List<CellModel> targets = new List<CellModel>();
             for (int r = _selection.Row1; r <= _selection.Row2; r++)
             {
                 for (int c = _selection.Column1; c <= _selection.Column2; c++)
@@ -1812,11 +2402,23 @@ namespace EasyExcelTool.Forms
                     }
 
                     CellModel cell = _model.GetCell(r, c);
-                    if (cell != null)
+                    if (cell != null && !string.IsNullOrEmpty(cell.Text))
                     {
-                        cell.Text = string.Empty;
+                        targets.Add(cell);
                     }
                 }
+            }
+
+            if (targets.Count == 0)
+            {
+                return;
+            }
+
+            PushUndoSnapshot();
+
+            for (int i = 0; i < targets.Count; i++)
+            {
+                targets[i].Text = string.Empty;
             }
 
             Invalidate();

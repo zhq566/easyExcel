@@ -377,7 +377,13 @@ namespace EasyExcelTool.Models
     /// 窗体编辑它，<see cref="Services.TableBuilder"/> 把它画成 EPLAN 图元。
     /// <para>
     /// 模型只在编辑期间和「上次表格」/模板文件里存在，<b>不</b>写进图纸的图元文字，
-    /// 所以插入后的表格就是一个纯几何组，改内容请整组删掉重新插入。
+    /// 所以插入后的表格是一个纯几何组，图上没有任何隐藏内容。
+    /// </para>
+    /// <para>
+    /// 要再改内容，用「编辑选中表格」：<see cref="Services.TableRecognizer"/> 会把图上的
+    /// 线和文字反算回本类型，再打开窗体编辑。反算能还原列宽行高、合并区、文字与对齐、
+    /// 字号粗斜体字体编号、线宽和边距；<see cref="TableId"/> 这类不落图的字段还原不出来，
+    /// 会被重新生成。
     /// </para>
     /// </summary>
     [Serializable]

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 
@@ -25,6 +26,20 @@ namespace EasyExcelTool.Services
     public static class DiagnosticLogger
     {
         private static readonly object Gate = new object();
+
+        /// <summary>
+        /// 会话开始前写入的记录（暂存）。
+        /// <para>
+        /// <b>为什么需要暂存</b>：EPLAN 先调 <c>IEplAction.OnRegister</c>（两个动作各写一行
+        /// 「动作已登记：…」），之后才调 <c>IEplAddIn.OnInit</c>，而 <see cref="BeginSession"/>
+        /// 会删掉整个日志文件。如果不暂存，动作登记这几行会被插件自己的初始化清掉，
+        /// 日志里只剩菜单注册，"动作到底有没有被登记"这个关键判断就失去了依据。
+        /// </para>
+        /// <para>
+        /// 暂存只发生在 <see cref="BeginSession"/> 之前，之后置为 <c>null</c>，写入直接落盘。
+        /// </para>
+        /// </summary>
+        private static List<string> _pending = new List<string>();
 
         /// <summary>
         /// 单次运行内的日志上限（字节）。到达上限后停止写入，防止某个疯狂循环把磁盘写满。
@@ -78,6 +93,11 @@ namespace EasyExcelTool.Services
         /// 由 <c>AddIn.OnInit</c> 在插件加载时调用一次。清空失败（文件被占用等）
         /// 只降级为"继续往后追加"，不影响主流程。
         /// </para>
+        /// <para>
+        /// <b>暂存必须冲刷出来</b>：调用本方法之前写过的内容（主要是
+        /// <c>IEplAction.OnRegister</c> 里的「动作已登记」）被删文件时一并没了，
+        /// 所以先清空文件、再把暂存的行按原顺序补写回去。
+        /// </para>
         /// </summary>
         public static void BeginSession()
         {
@@ -108,6 +128,22 @@ namespace EasyExcelTool.Services
                 {
                     // 文件被别的进程占用时只能继续追加，不能因此让插件加载失败。
                 }
+
+                // 把会话开始前的记录补回去（清空文件不用重新判断大小，直接追加）。
+                if (_pending != null && _pending.Count > 0)
+                {
+                    try
+                    {
+                        File.AppendAllText(LogFilePath, string.Concat(_pending), Encoding.UTF8);
+                    }
+                    catch
+                    {
+                        // 写不进去就放弃，不能因此让插件加载失败。
+                    }
+                }
+
+                // 之后的写入一律直接落盘，不再暂存。
+                _pending = null;
             }
         }
 
@@ -161,6 +197,14 @@ namespace EasyExcelTool.Services
 
                 lock (Gate)
                 {
+                    // 会话还没开始（OnRegister 早于 OnInit）：先攒着，
+                    // 等 BeginSession 清完文件再一起补写，否则这些行会被删掉。
+                    if (_pending != null)
+                    {
+                        _pending.Add(line);
+                        return;
+                    }
+
                     if (_full)
                     {
                         return;
